@@ -9,7 +9,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-name: Pilot action preflight
+name: Pilot nested action preflight
 
 on:
   pull_request:
@@ -20,50 +20,80 @@ permissions:
 
 jobs:
   inspect:
-    name: Check the direct action SHA
+    name: Check the nested action SHA
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Read the proposed workflow as data
+      - name: Read the proposed workflow and local composites as data
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
           APPROVED_ACTION: sshedge71/test-allowlist-action-src2-1796737202@a846bbe671bfc153134ccf69bebfc4d695383f41
         run: |
           if [[ ! $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::P02_UNVERIFIABLE: Expected a full PR head SHA"
+            echo "::error::PILOT_UNVERIFIABLE: Expected a full PR head SHA"
             exit 1
           fi
-          content=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/p02-runtime-probe.yml?ref=$HEAD_SHA" --jq '
-            if .type == "file" and .encoding == "base64" and (.content | type) == "string"
-            then .content else error("Cannot read the proposed workflow file") end
-          ')
-          printf '%s' "$content" | base64 --decode | ruby -ryaml -e '
+          ruby -ryaml -rjson -rbase64 -ropen3 -e '
             def unverifiable(reason)
-              abort "::error::P02_UNVERIFIABLE: #{reason}"
+              abort "::error::PILOT_UNVERIFIABLE: #{reason}"
             end
-            begin
-              workflow = YAML.safe_load(STDIN.read, aliases: false)
-            rescue Psych::Exception
-              unverifiable("Cannot parse the proposed workflow as plain YAML")
+
+            def read_manifest(path)
+              repo = ENV.fetch("GITHUB_REPOSITORY")
+              sha = ENV.fetch("HEAD_SHA")
+              data, status = Open3.capture2("gh", "api", "repos/#{repo}/contents/#{path}?ref=#{sha}")
+              unverifiable("Cannot read #{path} at the PR head") unless status.success?
+              file = JSON.parse(data)
+              unless file.is_a?(Hash) && file["type"] == "file" && file["encoding"] == "base64" && file["content"].is_a?(String)
+                unverifiable("Expected a file at #{path}")
+              end
+              manifest = YAML.safe_load(Base64.strict_decode64(file["content"].delete("\n")), aliases: false)
+              unverifiable("Expected a YAML mapping at #{path}") unless manifest.is_a?(Hash)
+              manifest
+            rescue JSON::ParserError, ArgumentError, Psych::Exception
+              unverifiable("Cannot parse #{path} as plain YAML")
             end
-            jobs = workflow["jobs"] if workflow.is_a?(Hash)
-            unless jobs.is_a?(Hash) && jobs.keys == ["probe"]
-              unverifiable("Expected the single pilot probe job")
+
+            def inspect_steps(steps, chain)
+              unless steps.is_a?(Array) && steps.all? { |step| step.is_a?(Hash) }
+                unverifiable("Expected steps at #{chain.last}")
+              end
+              refs = steps.select { |step| step.key?("uses") }.map { |step| step["uses"] }
+              ref = refs.first
+              unless refs.length == 1 && ref.is_a?(String)
+                unverifiable("Expected one action reference at #{chain.last}")
+              end
+              local = ref.match(%r{\A\$/(\.github/actions/p03-(?:parent|leaf))\z})
+              if local
+                path = "#{local[1]}/action.yml"
+                unverifiable("Composite cycle at #{path}") if chain.include?(path)
+                runs = read_manifest(path)["runs"]
+                unless runs.is_a?(Hash) && runs["using"] == "composite"
+                  unverifiable("Expected a composite action at #{path}")
+                end
+                return inspect_steps(runs["steps"], chain + [path])
+              end
+              unless ref.match?(%r{\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\z})
+                unverifiable("Expected a full-SHA action ref at #{chain.last}")
+              end
+              route = (chain + [ref]).join(" -> ")
+              unless ref == ENV.fetch("APPROVED_ACTION")
+                abort "::error::PILOT_UNAPPROVED_REF: #{route} is not approved by the pilot policy"
+              end
+              puts "PILOT APPROVED: #{route}"
             end
+
+            probes = {
+              "p02-base" => ".github/workflows/p02-runtime-probe.yml",
+              "p03-base" => ".github/workflows/p03-runtime-probe.yml"
+            }
+            path = probes.fetch(ENV.fetch("BASE_BRANCH")) { unverifiable("Unexpected pilot base") }
+            jobs = read_manifest(path)["jobs"]
+            unverifiable("Expected the single pilot probe job") unless jobs.is_a?(Hash) && jobs.keys == ["probe"]
             job = jobs.fetch("probe")
-            steps = job["steps"] if job.is_a?(Hash) && !job.key?("uses")
-            unless steps.is_a?(Array) && steps.all? { |step| step.is_a?(Hash) }
-              unverifiable("Expected direct steps in the probe job")
-            end
-            refs = steps.select { |step| step.key?("uses") }.map { |step| step["uses"] }
-            ref = refs.first
-            unless refs.length == 1 && ref.is_a?(String) && ref.match?(%r{\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\z})
-              unverifiable("Expected one direct action pinned to a full SHA")
-            end
-            unless ref == ENV.fetch("APPROVED_ACTION")
-              abort "::error::P02_UNAPPROVED_REF: #{ref} is not approved by the pilot policy"
-            end
-            puts "P02 APPROVED: #{ref}"
+            unverifiable("Expected a step job") unless job.is_a?(Hash) && !job.key?("uses")
+            inspect_steps(job["steps"], [path])
           '
