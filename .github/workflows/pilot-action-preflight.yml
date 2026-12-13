@@ -1,0 +1,69 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: Pilot action preflight
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    name: Check the direct action SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read the proposed workflow as data
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          APPROVED_ACTION: sshedge71/test-allowlist-action-src2-1796737202@a846bbe671bfc153134ccf69bebfc4d695383f41
+        run: |
+          if [[ ! $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::P02_UNVERIFIABLE: Expected a full PR head SHA"
+            exit 1
+          fi
+          content=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/p02-runtime-probe.yml?ref=$HEAD_SHA" --jq '
+            if .type == "file" and .encoding == "base64" and (.content | type) == "string"
+            then .content else error("Cannot read the proposed workflow file") end
+          ')
+          printf '%s' "$content" | base64 --decode | ruby -ryaml -e '
+            def unverifiable(reason)
+              abort "::error::P02_UNVERIFIABLE: #{reason}"
+            end
+            begin
+              workflow = YAML.safe_load(STDIN.read, aliases: false)
+            rescue Psych::Exception
+              unverifiable("Cannot parse the proposed workflow as plain YAML")
+            end
+            jobs = workflow["jobs"] if workflow.is_a?(Hash)
+            unless jobs.is_a?(Hash) && jobs.keys == ["probe"]
+              unverifiable("Expected the single pilot probe job")
+            end
+            job = jobs.fetch("probe")
+            steps = job["steps"] if job.is_a?(Hash) && !job.key?("uses")
+            unless steps.is_a?(Array) && steps.all? { |step| step.is_a?(Hash) }
+              unverifiable("Expected direct steps in the probe job")
+            end
+            refs = steps.select { |step| step.key?("uses") }.map { |step| step["uses"] }
+            ref = refs.first
+            unless refs.length == 1 && ref.is_a?(String) && ref.match?(%r{\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\z})
+              unverifiable("Expected one direct action pinned to a full SHA")
+            end
+            unless ref == ENV.fetch("APPROVED_ACTION")
+              abort "::error::P02_UNAPPROVED_REF: #{ref} is not approved by the pilot policy"
+            end
+            puts "P02 APPROVED: #{ref}"
+          '
