@@ -9,7 +9,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-name: Pilot nested action preflight
+name: Pilot remote composite preflight
 
 on:
   pull_request:
@@ -20,11 +20,11 @@ permissions:
 
 jobs:
   inspect:
-    name: Check the nested action SHA
+    name: Check the remote composite dependency
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Read the proposed workflow and local composites as data
+      - name: Read the proposed workflow and pinned composite manifests as data
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,23 +41,36 @@ jobs:
               abort "::error::PILOT_UNVERIFIABLE: #{reason}"
             end
 
-            def read_manifest(path)
-              repo = ENV.fetch("GITHUB_REPOSITORY")
-              sha = ENV.fetch("HEAD_SHA")
+            REMOTE_COMPOSITE = "test-sshedge-org/gha-fixture-action-nested-sha"
+            APPROVED_OUTER_SHAS = %w[
+              7a4ec57873c6d183f28b443a05a0aeb03d70666d
+              e9591260de5ebefcd81065c76fa495b1bc8b6a22
+            ].freeze
+
+            def read_manifest(path, repo: ENV.fetch("GITHUB_REPOSITORY"), sha: ENV.fetch("HEAD_SHA"))
+              label = "#{repo}/#{path}@#{sha}"
               data, status = Open3.capture2("gh", "api", "repos/#{repo}/contents/#{path}?ref=#{sha}")
-              unverifiable("Cannot read #{path} at the PR head") unless status.success?
+              unverifiable("Cannot read #{label}") unless status.success?
               file = JSON.parse(data)
               unless file.is_a?(Hash) && file["type"] == "file" && file["encoding"] == "base64" && file["content"].is_a?(String)
-                unverifiable("Expected a file at #{path}")
+                unverifiable("Expected a file at #{label}")
               end
               manifest = YAML.safe_load(Base64.strict_decode64(file["content"].delete("\n")), aliases: false)
-              unverifiable("Expected a YAML mapping at #{path}") unless manifest.is_a?(Hash)
+              unverifiable("Expected a YAML mapping at #{label}") unless manifest.is_a?(Hash)
               manifest
             rescue JSON::ParserError, ArgumentError, Psych::Exception
-              unverifiable("Cannot parse #{path} as plain YAML")
+              unverifiable("Cannot parse #{label} as plain YAML")
             end
 
-            def inspect_steps(steps, chain)
+            def inspect_composite(manifest, chain, label, allow_local:)
+              runs = manifest["runs"]
+              unless runs.is_a?(Hash) && runs["using"] == "composite"
+                unverifiable("Expected a composite action at #{label}")
+              end
+              inspect_steps(runs["steps"], chain + [label], allow_local: allow_local)
+            end
+
+            def inspect_steps(steps, chain, allow_local: true)
               unless steps.is_a?(Array) && steps.all? { |step| step.is_a?(Hash) }
                 unverifiable("Expected steps at #{chain.last}")
               end
@@ -69,15 +82,19 @@ jobs:
               local = ref.match(%r{\A\$/(\.github/actions/p03-(?:parent|leaf))\z})
               if local
                 path = "#{local[1]}/action.yml"
+                unverifiable("Unsupported repo-relative ref in a remote composite at #{chain.last}") unless allow_local
                 unverifiable("Composite cycle at #{path}") if chain.include?(path)
-                runs = read_manifest(path)["runs"]
-                unless runs.is_a?(Hash) && runs["using"] == "composite"
-                  unverifiable("Expected a composite action at #{path}")
-                end
-                return inspect_steps(runs["steps"], chain + [path])
+                return inspect_composite(read_manifest(path), chain, path, allow_local: true)
               end
-              unless ref.match?(%r{\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\z})
+              parts = ref.match(%r{\A([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})\z})
+              unless parts
                 unverifiable("Expected a full-SHA action ref at #{chain.last}")
+              end
+              repo, sha = parts.captures
+              if repo == REMOTE_COMPOSITE && APPROVED_OUTER_SHAS.include?(sha)
+                path = "#{repo}/action.yml@#{sha}"
+                unverifiable("Composite cycle at #{path}") if chain.include?(path)
+                return inspect_composite(read_manifest("action.yml", repo: repo, sha: sha), chain, path, allow_local: false)
               end
               route = (chain + [ref]).join(" -> ")
               unless ref == ENV.fetch("APPROVED_ACTION")
@@ -88,7 +105,8 @@ jobs:
 
             probes = {
               "p02-base" => ".github/workflows/p02-runtime-probe.yml",
-              "p03-base" => ".github/workflows/p03-runtime-probe.yml"
+              "p03-base" => ".github/workflows/p03-runtime-probe.yml",
+              "p04-base" => ".github/workflows/p04-runtime-probe.yml"
             }
             path = probes.fetch(ENV.fetch("BASE_BRANCH")) { unverifiable("Unexpected pilot base") }
             jobs = read_manifest(path)["jobs"]
