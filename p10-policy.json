@@ -1,0 +1,6 @@
+{
+  "repository": "test-sshedge-org/gha-pilot-dependabot-action-bump",
+  "catalog": ["sshedge71/test-allowlist-action-src2-1796737202@dae4beca83e030cb438e4a947005b796e5de909c"],
+  "live": ["sshedge71/test-allowlist-action-src2-1796737202@dae4beca83e030cb438e4a947005b796e5de909c"],
+  "test_scenario": "P10 queue fixture; not a live policy readback"
+}
