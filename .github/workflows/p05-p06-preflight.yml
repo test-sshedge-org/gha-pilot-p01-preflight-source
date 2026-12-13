@@ -1,0 +1,126 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: Pilot reusable and lockfile preflight
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    name: Check the reusable chain or locked SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read the exact workflow and dependency data
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          ruby -ryaml -rjson -rbase64 -ropen3 -e '
+            FIXTURE = "sshedge71/test-allowlist-action-src2-1796737202"
+            APPROVED = "a846bbe671bfc153134ccf69bebfc4d695383f41"
+            SHA = /\A[0-9a-f]{40}\z/
+
+            def fail_check(code, message)
+              abort "::error::#{code}: #{message}"
+            end
+            def unverifiable(message)
+              fail_check("PILOT_UNVERIFIABLE", message)
+            end
+            def api(endpoint, label)
+              data, status = Open3.capture2("gh", "api", endpoint)
+              unverifiable("Cannot read #{label}") unless status.success?
+              JSON.parse(data)
+            end
+            def manifest(repo, path, sha)
+              label = "#{repo}/#{path}@#{sha}"
+              file = api("repos/#{repo}/contents/#{path}?ref=#{sha}", label)
+              unless file.is_a?(Hash) && file["type"] == "file" && file["encoding"] == "base64"
+                unverifiable("Expected a file at #{label}")
+              end
+              data = YAML.safe_load(Base64.strict_decode64(file.fetch("content").delete("\n")), aliases: false)
+              unverifiable("Expected a YAML mapping at #{label}") unless data.is_a?(Hash)
+              data
+            end
+            def only_job(data, key)
+              jobs = data["jobs"]
+              unless jobs.is_a?(Hash) && jobs.keys == [key] && jobs[key].is_a?(Hash)
+                unverifiable("Expected the pilot job #{key}")
+              end
+              jobs[key]
+            end
+            def action_ref(data)
+              steps = only_job(data, "probe")["steps"]
+              unless steps.is_a?(Array) && steps.all? { |step| step.is_a?(Hash) }
+                unverifiable("Expected step YAML")
+              end
+              refs = steps.select { |step| step.key?("uses") }.map { |step| step["uses"] }
+              unverifiable("Expected a single action ref") unless refs.length == 1 && refs.first.is_a?(String)
+              refs.first
+            end
+            def read_callee(ref, repo, path)
+              prefix = "#{repo}/#{path}@"
+              sha = ref.delete_prefix(prefix) if ref.is_a?(String) && ref.start_with?(prefix)
+              unverifiable("Expected a pinned call to #{repo}/#{path}") unless sha&.match?(SHA)
+              manifest(repo, path, sha)
+            end
+            def verify_reusable(repo, head)
+              workflow = ".github/workflows/p05-runtime-probe.yml"
+              outer = only_job(manifest(repo, workflow, head), "call-middle")["uses"]
+              middle = read_callee(outer, "test-sshedge-org/gha-fixture-action-nested-sha", ".github/workflows/cond-middle.yml")
+              inner = only_job(middle, "call-leaf")["uses"]
+              leaf = read_callee(inner, "test-sshedge-org/test-sha-reusable-source", ".github/workflows/cond-reusable-step.yml")
+              ref = action_ref(leaf)
+              expected = /\A#{Regexp.escape(FIXTURE)}@[0-9a-f]{40}\z/
+              unverifiable("Expected one pinned external step action") unless ref.match?(expected)
+              route = [workflow, outer, inner, ref].join(" -> ")
+              fail_check("PILOT_UNAPPROVED_REF", route) unless ref == "#{FIXTURE}@#{APPROVED}"
+              puts "PILOT APPROVED: #{route}"
+            end
+            def verify_lock(repo, head)
+              workflow = ".github/workflows/p06-runtime-probe.yml"
+              ref = action_ref(manifest(repo, workflow, head))
+              tag = "p06-lock-control"
+              unverifiable("Unexpected pilot action reference") unless ref == "#{FIXTURE}@#{tag}"
+              lock = manifest(repo, ".github/workflows/actions.lock", head)
+              unless lock["version"] == "v0.0.3" && lock.dig("workflows", workflow) == [ref]
+                unverifiable("Missing or unexpected workflow lock coverage")
+              end
+              entry = lock.dig("dependencies", ref)
+              commit = entry["commit"] if entry.is_a?(Hash)
+              pin = commit.delete_prefix("sha1-") if commit.is_a?(String) && commit.start_with?("sha1-")
+              unless pin&.match?(SHA) && entry["ref"] == tag &&
+                  entry["owner_id"] == 206508314 && entry["repo_id"] == 1488524043
+                unverifiable("Invalid pin or repository identity")
+              end
+              relation = api("repos/#{FIXTURE}/compare/#{pin}...#{tag}", "locked SHA reachability")
+              unverifiable("Pin is not reachable from the declared tag") unless relation.dig("merge_base_commit", "sha") == pin
+              fail_check("PILOT_UNAPPROVED_LOCK_PIN", "#{workflow} -> #{ref} -> #{pin}") unless pin == APPROVED
+              puts "PILOT APPROVED LOCK: #{workflow} -> #{ref} -> #{pin}"
+            end
+
+            begin
+              repo = ENV.fetch("GITHUB_REPOSITORY")
+              head = ENV.fetch("HEAD_SHA")
+              unverifiable("Invalid PR head") unless head.match?(SHA)
+              case ENV.fetch("BASE_BRANCH")
+              when "p05-base" then verify_reusable(repo, head)
+              when "p06-base" then verify_lock(repo, head)
+              else unverifiable("Unexpected pilot base")
+              end
+            rescue JSON::ParserError, Psych::Exception, ArgumentError, KeyError, TypeError
+              unverifiable("Malformed workflow, lockfile, or API data")
+            end
+          '
