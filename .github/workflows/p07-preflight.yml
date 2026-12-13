@@ -1,0 +1,69 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: Pilot Dependabot preflight
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    name: Check catalog and publication
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read the proposed action and trusted pilot records
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          ruby -ryaml -rjson -rbase64 -ropen3 -e '
+            def fail_check(code, message)
+              abort "::error::#{code}: #{message}"
+            end
+            def read_file(repo, path, ref)
+              data, status = Open3.capture2("gh", "api", "repos/#{repo}/contents/#{path}?ref=#{ref}")
+              fail_check("PILOT_UNVERIFIABLE", "Cannot read #{path}") unless status.success?
+              file = JSON.parse(data)
+              unless file.is_a?(Hash) && file["type"] == "file" && file["encoding"] == "base64"
+                fail_check("PILOT_UNVERIFIABLE", "Expected a file at #{path}")
+              end
+              Base64.strict_decode64(file.fetch("content").delete("\n"))
+            end
+            begin
+              sha = ENV.fetch("HEAD_SHA")
+              fail_check("PILOT_UNVERIFIABLE", "Invalid PR head") unless sha.match?(/\A[0-9a-f]{40}\z/)
+              repo = ENV.fetch("GITHUB_REPOSITORY")
+              path = ".github/workflows/dependabot-action-probe.yml"
+              data = YAML.safe_load(read_file(repo, path, sha), aliases: false)
+              steps = data.dig("jobs", "probe", "steps")
+              refs = steps.filter_map { |step| step["uses"] if step.key?("uses") }
+              ref = refs.first
+              exact = %r{\Asshedge71/test-allowlist-action-src2-1796737202@[0-9a-f]{40}\z}
+              unless refs.length == 1 && ref.is_a?(String) && ref.match?(exact)
+                fail_check("PILOT_UNVERIFIABLE", "Expected a single exact fixture action reference")
+              end
+              source = "test-sshedge-org/gha-pilot-p01-preflight-source"
+              policy = JSON.parse(read_file(source, "p07-policy.json", "p07-policy"))
+              unless policy["repository"] == repo && %w[catalog live].all? { |key|
+                policy[key].is_a?(Array) && policy[key].all? { |item| item.is_a?(String) && item.match?(exact) }
+              }
+                fail_check("PILOT_UNVERIFIABLE", "Invalid scoped pilot policy or publication snapshot")
+              end
+              fail_check("PILOT_UNAPPROVED_REF", ref) unless policy["catalog"].include?(ref)
+              fail_check("PILOT_APPROVED_NOT_LIVE", ref) unless policy["live"].include?(ref)
+              puts "PILOT_APPROVED_AND_LIVE: #{ref}"
+            rescue JSON::ParserError, Psych::Exception, ArgumentError, KeyError, TypeError, NoMethodError
+              fail_check("PILOT_UNVERIFIABLE", "Malformed workflow or pilot policy")
+            end
+          '
